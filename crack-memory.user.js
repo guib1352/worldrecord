@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 요약메모리 관리
 // @namespace    https://crack.wrtn.ai/
-// @version      6.2.0
+// @version      6.2.2
 // @description  단기기억/관계도 자동삭제·일괄삭제, 목표 자동대체, 업데이트 알림·창 자동 열기 설정.
 // @match        https://crack.wrtn.ai/*
 // @run-at       document-idle
@@ -149,6 +149,17 @@
     if(TYPES.some(t=>t!==type&&!peers[t])&&rows.some(r=>!r.type))throw Error('유형 교차 확인 불가 · 처리 중단');
   }
   function content(row){return JSON.stringify([row.title||'',row.summary||'']);}
+  function refreshPending(pending,byId){
+    for(const id of Object.keys(pending)){
+      const row=byId.get(id);
+      if(!row){delete pending[id];continue;}
+      const now=signature(row);
+      if(pending[id]===now)continue;
+      let old;try{old=JSON.parse(pending[id]);}catch(_){}
+      if(Array.isArray(old)&&old.length===4&&old[0]===(row.title||'')&&old[1]===(row.summary||'')&&old[3]===(row.createdAt||''))pending[id]=now;
+      else delete pending[id];
+    }
+  }
   function index(rows,type){return new Map(rows.map(row=>[validate(row,type),row]));}
   function current(ctx){return ctx===memory.context && ctx.room===chatId();}
   function check(ctx){if(!current(ctx))throw Error('채팅방이 변경됨');}
@@ -203,10 +214,9 @@
       for(const [id,row] of after){
         const old=before.get(id);
         if(!old||content(old)!==content(row)){pending[id]=signature(row);count++;}
-        else if(pending[id]===signature(old))pending[id]=signature(row);
       }
     }
-    for(const id of Object.keys(pending))if(!after.has(id)||pending[id]!==signature(after.get(id)))delete pending[id];
+    refreshPending(pending,after);
     // Persist targets before advancing baseline so a storage error cannot absorb a change.
     storePending(ctx.room,type,pending);
     ctx.baseline[type]=after;
@@ -223,8 +233,8 @@
     ownLock(ctx);
     const pending=pendingFor(ctx.room,type),byId=index(rows,type);
     const policy=POLICIES[type];
-    if(auto&&!policy.enabled(settingsSnapshot))return;
-    for(const id of Object.keys(pending))if(!byId.has(id)||pending[id]!==signature(byId.get(id)))delete pending[id];
+    if(auto&&(!policy.enabled(settingsSnapshot)||!policy.enabled(memory.settings)))return;
+    refreshPending(pending,byId);
     storePending(ctx.room,type,pending);
     const candidates=rows.filter(row=>pending[validate(row,type)]===signature(row));
     if(!candidates.length){if(!auto)report(`${LABELS[type]} 0`);return;}
@@ -233,6 +243,7 @@
     const attempted=new Map();
     for(const entry of candidates){
       ownLock(ctx);
+      if(auto&&!policy.enabled(memory.settings))break;
       const id=validate(entry,type);
       // Include uncertain responses in verification; a server may have applied a timed-out request.
       attempted.set(id,entry);
@@ -240,6 +251,7 @@
         if(!action.done(entry))await api(ctx.room,action.method,`/summaries/${encodeURIComponent(id)}`,action.body);
       }catch(err){report(`${LABELS[type]}: ${err.message}`);}
     }
+    if(!attempted.size){report(`${LABELS[type]} 자동관리 해제 · 미처리 대상 유지`);return;}
     let after;
     for(const delay of [0,350,700,1050]){
       if(delay)await wait(delay);
@@ -260,7 +272,7 @@
       if(!observed)before.delete(id);
       else if(String(observed.title||'')===String(entry.title||''))before.set(id,observed);
     }
-    report(`${LABELS[type]} ${confirmed.length}${candidates.length>confirmed.length?` (실패 ${candidates.length-confirmed.length})`:''}`);
+    report(`${LABELS[type]} ${confirmed.length}${attempted.size>confirmed.length?` (실패 ${attempted.size-confirmed.length})`:''}${candidates.length>attempted.size?` (자동관리 해제 · 미처리 ${candidates.length-attempted.size})`:''}`);
   }
   async function initializeRoom(ctx){
     const snap=await snapshots(ctx);check(ctx);
@@ -298,10 +310,10 @@
       }catch(err){if(!current(ctx))throw err;report(`${LABELS[type]}: ${err.message}`);}
     }
   }
-  async function handleSignal(ctx){
+  async function handleSignal(ctx,settingsSnapshot){
     await exclusive(ctx,async()=>{
       const targets=await collectTargets(ctx);
-      await runAutomatic(ctx,targets,{...memory.settings});
+      if(TYPES.some(t=>POLICIES[t].enabled(settingsSnapshot)))await runAutomatic(ctx,targets,settingsSnapshot);
     });
   }
 
@@ -313,7 +325,13 @@
     if(!noticeFor(ctx.room))storeNotice(ctx.room,true);
     renderNotice();
   }
-  // DP01: publish a bounded batch. Presentation does not wait for the API queue.
+  // Presentation is independent of API success; opening waits for any queued automatic writes.
+  function flushAutoOpen(ctx){
+    if(!current(ctx)||ctx.timer||ctx.autoBatches)return;
+    const nodes=[...ctx.openSignals];ctx.openSignals.clear();
+    if(!nodes.length||!memory.settings.autoOpen)return;
+    try{openSummaryFromSignal(ctx,nodes);}catch(err){report(`요약메모리 자동 열기: ${err.message}`);}
+  }
   function markSignal(node){
     const ctx=memory.context;if(!ctx||!current(ctx)||observedSignals.has(node))return;
     observedSignals.add(node);
@@ -325,11 +343,16 @@
       ctx.timer=0;
       const nodes=[...ctx.signals];ctx.signals.clear();
       if(!current(ctx))return;
-      enqueue(ctx,()=>handleSignal(ctx));
-      // Click the latest valid completion notice without waiting for queued API work.
-      if(memory.settings.autoOpen){
-        try{openSummaryFromSignal(ctx,nodes);}catch(err){report(`요약메모리 자동 열기: ${err.message}`);}
-      }
+      const settingsSnapshot={...memory.settings};
+      const automatic=TYPES.some(t=>POLICIES[t].enabled(settingsSnapshot));
+      if(memory.settings.autoOpen)for(const node of nodes)ctx.openSignals.add(node);
+      if(automatic)ctx.autoBatches++;
+      enqueue(ctx,async()=>{
+        try{await handleSignal(ctx,settingsSnapshot);}
+        finally{if(automatic){ctx.autoBatches--;flushAutoOpen(ctx);}}
+      });
+      // With every automatic mode disabled, there is no deletion to wait for.
+      flushAutoOpen(ctx);
     },350);
   }
 
@@ -360,7 +383,7 @@
     const next=chatId();if(next===memory.chat)return;
     if(memory.context)clearTimeout(memory.context.timer);
     clearHighlights();observedSignals=new WeakSet();
-    memory.chat=next;memory.context=next?{room:next,baseline:Object.create(null),timer:0,signals:new Set()}:null;
+    memory.chat=next;memory.context=next?{room:next,baseline:Object.create(null),timer:0,signals:new Set(),openSignals:new Set(),autoBatches:0}:null;
     inspectAdded(document.body,true);renderNotice();schedulePanel();
     const ctx=memory.context;if(ctx)enqueue(ctx,()=>initializeRoom(ctx));
   }
@@ -384,14 +407,13 @@
     for(const el of document.querySelectorAll('[role="dialog"],[aria-modal="true"]')){
       if(el.id==='cmm51-settings')continue;
       const txt=el.textContent||'';
-      if(txt.includes('요약 메모리')&&txt.includes('장기 기억')&&txt.includes('단기 기억'))return el;
+      if(/요약\s*메모리/.test(txt)&&/장기\s*기억/.test(txt)&&/단기\s*기억/.test(txt))return el;
     }
     return null;
   }
-  // DP09: open only from the current batch; no dependency on API results.
+  // DP09: open from a current completion signal after automatic work settles, even on failure.
   function openSummaryFromSignal(ctx,nodes){
     if(!current(ctx)||findDialog()||!memory.settings.autoOpen)return;
-    const visible=el=>el.getClientRects().length&&!el.closest('[hidden],[aria-hidden="true"],[inert]')&&getComputedStyle(el).visibility==='visible';
     const exact=el=>el.textContent?.replace(/\s/g,'')==='확인하기';
     for(const node of [...nodes].reverse()){
       if(!node.isConnected||!SIGNAL.test(node.textContent||''))continue;
@@ -403,12 +425,25 @@
   }
 
   const TAB_LABELS={shortTerm:'단기 기억',relationship:'관계도',goal:'목표',longTerm:'장기 기억'};
-  function tabFor(dialog,type){return [...dialog.querySelectorAll('button,[role="tab"]')].find(b=>b.textContent?.replace(/\s/g,'')===TAB_LABELS[type]?.replace(/\s/g,''));}
+  function compact(text){return String(text||'').replace(/\s/g,'');}
+  function visible(el){return !!el?.getClientRects().length&&!el.closest('[hidden],[aria-hidden="true"],[inert]')&&getComputedStyle(el).visibility==='visible';}
+  function tabFor(dialog,type){
+    const label=compact(TAB_LABELS[type]);
+    const matches=[...dialog.querySelectorAll('button,[role="tab"]')].filter(el=>{
+      if(el.closest('[id^="cmm51-"]')||!visible(el))return false;
+      const text=compact(el.textContent),aria=compact(el.getAttribute('aria-label'));
+      return text===label||aria===label||text===label+'N'||text==='N'+label;
+    });
+    const roles=matches.filter(el=>el.getAttribute('role')==='tab');
+    return roles.length===1?roles[0]:matches.length===1?matches[0]:null;
+  }
   function activeTab(dialog){
     if(!dialog)return '';
     const tabs=Object.keys(TAB_LABELS).map(t=>[t,tabFor(dialog,t)]).filter(([,tab])=>tab);
-    const explicit=tabs.filter(([,tab])=>tab.getAttribute('aria-selected')==='true'||tab.getAttribute('data-state')==='active'||tab.getAttribute('aria-pressed')==='true'||tab.classList.contains('active'));
+    const explicit=tabs.filter(([,tab])=>tab.getAttribute('aria-selected')==='true'||tab.getAttribute('data-state')==='active'||tab.getAttribute('aria-pressed')==='true'||tab.getAttribute('data-active')==='true'||tab.classList.contains('active'));
     if(explicit.length)return explicit.length===1?explicit[0][0]:'';
+    const linked=tabs.filter(([,tab])=>{const panel=document.getElementById(tab.getAttribute('aria-controls')||'');return panel&&dialog.contains(panel)&&visible(panel);});
+    if(linked.length===1)return linked[0][0];
     const styled=tabs.filter(([,tab])=>{const style=getComputedStyle(tab);return style.backgroundColor==='rgb(255, 255, 255)'||style.color==='rgb(0, 0, 0)';});
     return styled.length===1?styled[0][0]:'';
   }
@@ -419,24 +454,49 @@
     btn.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();click();});
     return btn;
   }
-  function visibleNewRows(dialog,type,rows){
-    if(activeTab(dialog)!==type)return [];
+  // Capture UI evidence before network waits; resolve IDs independently.
+  function captureNewEvidence(dialog,type){
+    if(activeTab(dialog)!==type)return null;
     const linked=tabFor(dialog,type)?.getAttribute('aria-controls');
     const panel=linked?document.getElementById(linked):null;
-    const scope=panel&&dialog.contains(panel)?panel:dialog;
-    const badges=[...scope.querySelectorAll('span,div,small,b')].filter(el=>!el.childElementCount&&el.textContent?.trim()==='N'&&!el.closest('#cmm51-panel,#cmm51-settings')&&el.getClientRects().length);
-    const selected=new Set();
-    for(const badge of badges){
-      let node=badge.parentElement;
-      for(let depth=0;node&&node!==dialog&&depth<5;depth++,node=node.parentElement){
-        if((node.textContent||'').length>850)break;
-        if(badges.filter(b=>node.contains(b)).length>1)break;
-        const exact=new Set([...node.querySelectorAll('*')].filter(el=>!el.childElementCount&&el.getClientRects().length).map(el=>el.textContent?.trim()));
-        const matches=rows.filter(row=>row.title&&exact.has(String(row.title).trim()));
-        if(matches.length===1){selected.add(validate(matches[0],type));break;}
-        if(matches.length>1)break;
+    const panels=[...dialog.querySelectorAll('[role="tabpanel"]')].filter(visible);
+    const scope=panel&&dialog.contains(panel)&&visible(panel)?panel:panels.length===1?panels[0]:dialog;
+    const tabs=Object.keys(TAB_LABELS).map(t=>tabFor(dialog,t)).filter(Boolean);
+    const normalize=text=>String(text||'').replace(/\s+/g,' ').trim();
+    const badges=[...scope.querySelectorAll('span,div,small,b,strong,i,em')].filter(el=>!el.childElementCount&&normalize(el.textContent)==='N'&&!el.closest('#cmm51-panel,#cmm51-settings,[role="tab"],[role="tablist"],nav')&&visible(el)&&!tabs.some(tab=>tab.contains(el)));
+    const textWithoutBadge=(el,badge)=>{
+      const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);let text='',part;
+      while((part=walker.nextNode()))if(!badge.contains(part))text+=part.nodeValue;
+      return normalize(text);
+    };
+    return badges.map(badge=>{
+      const levels=[];
+      for(let node=badge.parentElement,depth=0;node&&node!==scope&&node!==dialog&&depth<7;node=node.parentElement,depth++){
+        if(badges.filter(b=>node.contains(b)).length!==1)break;
+        const elements=[node,...node.querySelectorAll('*')].filter(el=>visible(el)&&!badge.contains(el)&&!el.closest('#cmm51-panel,#cmm51-settings'));
+        const headings=elements.filter(el=>el.matches('h1,h2,h3,h4,h5,h6,[role="heading"],[data-summary-title]'));
+        const candidates=headings.length?headings:elements;
+        levels.push({explicit:headings.length>0,texts:[...new Set(candidates.map(el=>textWithoutBadge(el,badge)).filter(Boolean))]});
+        if(headings.length)break;
+      }
+      return levels;
+    });
+  }
+  function resolveNewEvidence(type,evidence,rows){
+    if(!evidence)return [];
+    const normalize=text=>String(text||'').replace(/\s+/g,' ').trim();
+    const selected=new Set(),titleMap=new Map();
+    for(const row of rows){const title=normalize(row.title);if(title){const group=titleMap.get(title)||[];group.push(row);titleMap.set(title,group);}}
+    for(const levels of evidence){
+      const explicit=levels.find(level=>level.explicit);
+      for(const level of explicit?[explicit]:levels){
+        if(level.explicit&&level.texts.length!==1)break;
+        const matches=new Set(level.texts.flatMap(text=>titleMap.get(text)||[]));
+        if(matches.size===1){selected.add(validate([...matches][0],type));break;}
+        if(matches.size>1)break;
       }
     }
+    if(evidence.length>selected.size)report(`${LABELS[type]} N 표시 ${evidence.length}개 중 ${selected.size}개 식별 · 불명확한 대상은 제외`);
     return rows.filter(row=>selected.has(validate(row,type)));
   }
   async function selectTab(ctx,dialog,type){
@@ -456,9 +516,12 @@
     const dialog=findDialog(),ctx=memory.context;
     if(!dialog||!ctx||!current(ctx)){report('요약메모리 창을 열어주세요');return;}
     const active=activeTab(dialog),types=all?TYPES:[active];
-    if(!active||types.some(t=>!TYPES.includes(t))){report('현재 탭 확인 실패');return;}
+    if(!all&&!TYPES.includes(active)){report('현재 탭 확인 실패');return;}
+    if(all&&!active)report('현재 탭 확인 실패 · 일괄적용은 계속 진행');
     if(ctx.manualQueued)return;
-    ctx.manualQueued=true;
+    ctx.manualQueued=all?'all':'one';
+    ensurePanel();
+    report(all?'일괄적용 시작':`${LABELS[active]} 처리 시작`);
     enqueue(ctx,async()=>{
       try{await exclusive(ctx,async()=>{
         const settingsSnapshot={...memory.settings};
@@ -467,16 +530,14 @@
           for(const type of [...types].sort((a,b)=>Number(b===active)-Number(a===active))){
             try{
               await selectTab(ctx,dialog,type);ownLock(ctx);
+              const evidence=captureNewEvidence(dialog,type);
               const rows=await list(ctx.room,type);ownLock(ctx);
               if(findDialog()!==dialog||activeTab(dialog)!==type)throw Error('현재 탭이 변경됨');
               const pending=pendingFor(ctx.room,type);
-              for(const item of visibleNewRows(dialog,type,rows))pending[validate(item,type)]=signature(item);
+              for(const item of resolveNewEvidence(type,evidence,rows))pending[validate(item,type)]=signature(item);
               storePending(ctx.room,type,pending);
             }catch(err){if(!current(ctx))throw err;report(`${LABELS[type]} N 표시 미확인: ${err.message} · 저장된 대상만 처리`);}
           }
-        }finally{
-          if(current(ctx)&&findDialog()===dialog&&activeTab(dialog)!==active)try{await selectTab(ctx,dialog,active);}catch(err){report(err.message);}
-        }
         ownLock(ctx);
         // Cross-type duplicate check on successful reads; isolate failures.
         const fresh=await snapshots(ctx);ownLock(ctx);
@@ -489,7 +550,13 @@
             await executeType(ctx,type,rows,settingsSnapshot);
           }catch(err){if(!current(ctx))throw err;report(`${LABELS[type]}: ${err.message}`);}
         }
-      });}finally{ctx.manualQueued=false;}
+        }finally{
+          if(active&&current(ctx)&&findDialog()===dialog&&activeTab(dialog)!==active)try{await selectTab(ctx,dialog,active);}catch(err){report(err.message);}
+        }
+      });}finally{
+        ctx.manualQueued=false;
+        if(current(ctx))schedulePanel();
+      }
     });
   }
 
@@ -558,7 +625,13 @@
     if(!panel)return;
     const type=activeTab(dialog);
     const label=type==='goal'?'대체':'삭제';
-    if(panel.children[1].textContent!==label)panel.children[1].textContent=label;
+    const busy=memory.context?.manualQueued;
+    const labels=[busy==='all'?'처리 중':'일괄적용',busy==='one'?'처리 중':label];
+    for(let i=0;i<2;i++){
+      const control=panel.children[i];
+      if(control.disabled!==!!busy)control.disabled=!!busy;
+      if(control.textContent!==labels[i])control.textContent=labels[i];
+    }
     const show=TYPES.includes(type);
     if(panel.children[1].hidden===show)panel.children[1].hidden=!show;
     positionPanel(dialog,panel);
